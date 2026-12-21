@@ -39,6 +39,10 @@ from src.utils import (
 BUFFER_SIZE = 4096
 # Số round liên tiếp bảng định tuyến không đổi để coi là đã hội tụ (theo AGENTS.md mục 3.4)
 CONVERGENCE_STABLE_ROUNDS = 3
+# Cửa sổ chờ khởi động tối đa giúp mọi tiến trình anh em kịp bind() cổng UDP trước Round 1
+MAX_STARTUP_DELAY = 0.2
+# Giới hạn số gói rút cạn non-blocking khi hết deadline để tránh giữ gói cũ sang round sau
+MAX_DRAIN_PACKETS = 128
 
 Number = Union[int, float]
 
@@ -113,6 +117,12 @@ class Router:
         self.converged_round: Optional[int] = None
         self.shutdown_requested = False
 
+        # Bộ đệm đồng bộ theo round: tránh tiến trình nhanh gửi round r+1 làm lệch nhịp
+        # tiến trình chậm đang ở round r, đồng thời bỏ qua gói UDP đến trễ/ngược thứ tự.
+        self.current_round = 0
+        self.last_dv_round: Dict[str, int] = {v: 0 for v in self.neighbors}
+        self.future_dvs: list[tuple[int, str, Dict[str, Number]]] = []
+
     def get_routing_table(self) -> Dict[str, Dict[str, Any]]:
         """Trả về bản sao bảng định tuyến hiện tại theo định dạng chuẩn."""
         return {
@@ -153,6 +163,44 @@ class Router:
             }
             sock.sendto(encode_packet(packet), self.neighbor_addrs[neighbor_id])
 
+    def _sanitize_vector(self, vector: Mapping[str, Any]) -> Dict[str, Number]:
+        """Kiểm tra hợp lệ từng chi phí trong vector nhận được và kẹp trần về self.infinity."""
+        sanitized_vector: Dict[str, Number] = {}
+        for dest in self.all_nodes:
+            val = vector.get(dest, self.infinity)
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and val >= 0
+            ):
+                sanitized_vector[dest] = min(val, self.infinity)
+            else:
+                sanitized_vector[dest] = self.infinity
+        return sanitized_vector
+
+    def _apply_dv_update(
+        self, sender: str, pkt_round: int, sanitized_vector: Dict[str, Number]
+    ) -> None:
+        """Áp dụng DV_UPDATE nếu bản tin không cũ hơn round mới nhất đã nhận từ sender."""
+        if pkt_round >= self.last_dv_round[sender]:
+            self.neighbor_dvs[sender] = sanitized_vector
+            self.last_dv_round[sender] = pkt_round
+
+    def _flush_pending_dvs(self) -> None:
+        """Áp dụng các gói DV_UPDATE tương lai đã đến sớm khi router bước tới đúng round."""
+        if not self.future_dvs:
+            return
+        ready: list[tuple[int, str, Dict[str, Number]]] = []
+        still_future: list[tuple[int, str, Dict[str, Number]]] = []
+        for entry in self.future_dvs:
+            if entry[0] <= self.current_round:
+                ready.append(entry)
+            else:
+                still_future.append(entry)
+        self.future_dvs = still_future
+        for pkt_round, sender, sanitized_vector in sorted(ready, key=lambda x: x[0]):
+            self._apply_dv_update(sender, pkt_round, sanitized_vector)
+
     def handle_packet(self, packet: Mapping[str, Any]) -> Optional[str]:
         """Xử lý 1 bản tin JSON nhận được (DV_UPDATE, LINK_UPDATE hoặc SHUTDOWN)."""
         pkt_type = packet.get("type")
@@ -161,9 +209,18 @@ class Router:
             sender = packet.get("sender")
             vector = packet.get("vector")
             if sender in self.neighbors and isinstance(vector, dict):
-                self.neighbor_dvs[sender] = {
-                    dest: vector.get(dest, self.infinity) for dest in self.all_nodes
-                }
+                raw_round = packet.get("round")
+                pkt_round = (
+                    raw_round
+                    if isinstance(raw_round, int) and not isinstance(raw_round, bool)
+                    else self.current_round
+                )
+                sanitized_vector = self._sanitize_vector(vector)
+                if pkt_round > self.current_round:
+                    # Tạm giữ gói thuộc round lớn hơn để tránh làm lệch nhịp 1-hop/round
+                    self.future_dvs.append((pkt_round, sender, sanitized_vector))
+                else:
+                    self._apply_dv_update(sender, pkt_round, sanitized_vector)
             return None
 
         if pkt_type == "LINK_UPDATE":
@@ -189,18 +246,40 @@ class Router:
 
         return None
 
-    def receive_packets(
+    def _receive_one_packet(
         self,
         sock: socket.socket,
-        duration: float,
+        log_callback: Callable[[str], None],
+    ) -> bool:
+        """Nhận, giải mã và xử lý một gói tin UDP duy nhất; trả về False nếu gặp lỗi socket."""
+        try:
+            raw_data, _ = sock.recvfrom(BUFFER_SIZE)
+        except OSError:
+            return False
+
+        try:
+            packet = decode_packet(raw_data)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            # Bỏ qua gói tin lỗi định dạng để tiến trình router không bị dừng đột ngột
+            return True
+
+        msg = self.handle_packet(packet)
+        if msg:
+            log_callback(msg)
+        return True
+
+    def receive_packets_until(
+        self,
+        sock: socket.socket,
+        deadline: float,
         log_callback: Callable[[str], None],
     ) -> None:
-        """Pha Receive: dùng select.select() để nhận gói tin UDP trong khung thời gian 1 round.
+        """Pha Receive: chờ gói tin UDP tới mốc thời gian cố định (anchored deadline).
 
-        Dùng time.monotonic() kết hợp timeout động (remaining) giúp tổng thời gian chờ
-        của round luôn bám sát interval mà không bị cộng dồn độ trễ khi nhận nhiều gói.
+        Neo theo deadline tuyệt đối (time.monotonic()) giúp tránh trôi nhịp cộng dồn
+        giữa các round. Sau khi hết giờ, hàm rút cạn các gói còn sẵn trong bộ đệm kernel
+        (non-blocking) để chúng không bị trễ sang round kế tiếp.
         """
-        deadline = time.monotonic() + duration
         while not self.shutdown_requested:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -211,20 +290,27 @@ class Router:
                 # Hết thời gian của round hiện tại
                 break
 
-            try:
-                raw_data, _ = sock.recvfrom(BUFFER_SIZE)
-            except OSError:
+            if not self._receive_one_packet(sock, log_callback):
+                return
+
+        # Rút cạn có giới hạn các gói tin đã đến sát mốc hết round trong bộ đệm UDP
+        for _ in range(MAX_DRAIN_PACKETS):
+            if self.shutdown_requested:
+                break
+            readable, _, _ = select.select([sock], [], [], 0)
+            if not readable:
+                break
+            if not self._receive_one_packet(sock, log_callback):
                 break
 
-            try:
-                packet = decode_packet(raw_data)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                # Bỏ qua gói tin lỗi định dạng để tiến trình router không bị dừng đột ngột
-                continue
-
-            msg = self.handle_packet(packet)
-            if msg:
-                log_callback(msg)
+    def receive_packets(
+        self,
+        sock: socket.socket,
+        duration: float,
+        log_callback: Callable[[str], None],
+    ) -> None:
+        """Hàm bọc tương thích ngược: nhận gói tin trong khoảng thời gian duration giây."""
+        self.receive_packets_until(sock, time.monotonic() + duration, log_callback)
 
     def recompute_routing_table(self, round_num: int) -> bool:
         """Pha Recompute: áp dụng phương trình Bellman-Ford phân tán.
@@ -297,6 +383,25 @@ class Router:
 
         # Tạo socket UDP (AF_INET = IPv4, SOCK_DGRAM = không kết nối giống RIP)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        log_file = None
+        bound = False
+
+        try:
+            # UDP không có trạng thái TIME_WAIT nên có thể bind lại ngay sau khi đóng socket;
+            # không bật SO_REUSEADDR để hệ điều hành báo lỗi Errno 98 khi bị trùng cổng router.
+            sock.bind((self.host, self.port))
+            bound = True
+        except OSError as exc:
+            # Không ghi đè logs/final_dv_<ID>.json nếu bind thất bại (VD: trùng cổng UDP)
+            print(
+                f"[Node {self.node_id}] Lỗi bind UDP socket tại {self.host}:{self.port}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            sock.close()
+            signal.signal(signal.SIGTERM, prev_handler)
+            return 1
+
         log_file = log_path.open("w", encoding="utf-8")
 
         def emit(text: str) -> None:
@@ -306,19 +411,27 @@ class Router:
             log_file.flush()
 
         try:
-            # Cho phép tái sử dụng cổng ngay sau khi tiến trình cũ vừa kết thúc
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((self.host, self.port))
+            # Cửa sổ đồng bộ khởi động: chờ ngắn để các tiến trình router khác kịp bind() cổng
+            # trước khi gửi DV_UPDATE Round 1, tránh mất gói đầu tiên (race condition).
+            startup_delay = min(MAX_STARTUP_DELAY, self.interval * 0.5)
+            self.receive_packets_until(sock, time.monotonic() + startup_delay, emit)
+
+            # Neo mốc bắt đầu vòng lặp để deadline từng round không bị trôi cộng dồn
+            loop_start = time.monotonic()
 
             for round_num in range(1, self.max_rounds + 1):
                 if self.shutdown_requested:
                     break
 
-                # Pha 1: Phát Distance Vector hiện hành tới tất cả hàng xóm
+                self.current_round = round_num
+
+                # Pha 1: Phát Distance Vector hiện hành trước khi áp dụng gói mới của round này
                 self.send_dv_to_neighbors(sock, round_num)
 
-                # Pha 2: Nhận DV_UPDATE / LINK_UPDATE / SHUTDOWN trong khoảng thời gian interval
-                self.receive_packets(sock, self.interval, emit)
+                # Pha 2: Áp dụng gói round_num đã tới sớm, rồi nhận tiếp tới deadline của round
+                self._flush_pending_dvs()
+                round_deadline = loop_start + round_num * self.interval
+                self.receive_packets_until(sock, round_deadline, emit)
 
                 if self.shutdown_requested:
                     break
@@ -334,10 +447,12 @@ class Router:
         except (KeyboardInterrupt, _GracefulStop):
             emit(f"[Node {self.node_id}] Stopping gracefully...")
         finally:
-            # Luôn xuất file logs/final_dv_<NODE_ID>.json để simulator.py đối chiếu với Dijkstra
-            converged = self.converged_round if self.converged_round is not None else -1
-            save_final_dv(self.log_dir, self.node_id, converged, self.get_routing_table())
-            log_file.close()
+            # Chỉ xuất file logs/final_dv_<NODE_ID>.json khi tiến trình đã bind() thành công
+            if bound:
+                converged = self.converged_round if self.converged_round is not None else -1
+                save_final_dv(self.log_dir, self.node_id, converged, self.get_routing_table())
+            if log_file is not None:
+                log_file.close()
             sock.close()
             signal.signal(signal.SIGTERM, prev_handler)
 
