@@ -51,29 +51,12 @@ def get_next_hop(
     return curr if prev.get(curr) == source else None
 
 
-def run_dijkstra(
-    nodes: Union[Mapping[str, Any], Iterable[str]],
-    links: Iterable[Mapping[str, Any]],
+def _run_dijkstra_from_adj(
+    adj: Mapping[str, Mapping[str, Number]],
     source: str,
     infinity: Number = float("inf"),
 ) -> Tuple[Dict[str, Number], Dict[str, Optional[str]]]:
-    """Chạy thuật toán Dijkstra từ một nút nguồn source trên đồ thị vô hướng.
-
-    Args:
-        nodes: Dict cấu hình nút (topology['nodes']) hoặc iterable chứa tên các nút.
-        links: Danh sách cạnh vô hướng gồm 'u', 'v', 'cost'.
-        source: Tên nút nguồn cần tính bảng định tuyến.
-        infinity: Ngưỡng vô cùng; cạnh hoặc đường đi có chi phí >= infinity xem như không tới được.
-
-    Returns:
-        Tuple (dist, prev):
-            - dist: {node_id: chi_phí_ngắn_nhất}
-            - prev: {node_id: nút_tiền_nhiệm_trên_đường_đi_ngắn_nhất}
-    """
-    # Tái sử dụng build_adjacency từ src/utils.py để tạo danh sách kề 2 chiều
-    nodes_map = nodes if isinstance(nodes, Mapping) else {n: {} for n in nodes}
-    adj = build_adjacency({"nodes": nodes_map, "links": list(links)})
-
+    """Lõi thuật toán Dijkstra chạy trên danh sách kề đã xây dựng sẵn (dùng chung nội bộ)."""
     if source not in adj:
         raise KeyError(f"Không tìm thấy nút nguồn '{source}' trong topology.")
 
@@ -114,10 +97,38 @@ def run_dijkstra(
     return dist, prev
 
 
+def run_dijkstra(
+    nodes: Union[Mapping[str, Any], Iterable[str]],
+    links: Iterable[Mapping[str, Any]],
+    source: str,
+    infinity: Number = float("inf"),
+) -> Tuple[Dict[str, Number], Dict[str, Optional[str]]]:
+    """Chạy thuật toán Dijkstra từ một nút nguồn source trên đồ thị vô hướng.
+
+    Args:
+        nodes: Dict cấu hình nút (topology['nodes']) hoặc iterable chứa tên các nút.
+        links: Danh sách cạnh vô hướng gồm 'u', 'v', 'cost'.
+        source: Tên nút nguồn cần tính bảng định tuyến.
+        infinity: Ngưỡng vô cùng; cạnh hoặc đường đi có chi phí >= infinity xem như không tới được.
+
+    Returns:
+        Tuple (dist, prev):
+            - dist: {node_id: chi_phí_ngắn_nhất}
+            - prev: {node_id: nút_tiền_nhiệm_trên_đường_đi_ngắn_nhất}
+    """
+    # Tái sử dụng build_adjacency từ src/utils.py để tạo danh sách kề 2 chiều
+    nodes_map = nodes if isinstance(nodes, Mapping) else {n: {} for n in nodes}
+    adj = build_adjacency({"nodes": nodes_map, "links": list(links)})
+    return _run_dijkstra_from_adj(adj, source, infinity=infinity)
+
+
 def compute_all_shortest_paths(
     topology: Mapping[str, Any],
 ) -> Dict[str, Dict[str, Dict[str, Any]]]:
     """Tính bảng định tuyến tối ưu cho mọi nút trong topology (giao tiếp với simulator.py).
+
+    Xây dựng danh sách kề 1 lần rồi tái sử dụng cho toàn bộ |N| nút nguồn để giảm
+    chi phí dựng đồ thị từ O(|N|*(|N|+|E|)) xuống O(|N|+|E|).
 
     Returns:
         Dict lồng dạng:
@@ -131,18 +142,19 @@ def compute_all_shortest_paths(
         }
     """
     nodes = topology["nodes"]
-    links = topology["links"]
     infinity: Number = topology.get("infinity", float("inf"))
+    adj = build_adjacency(topology)
+    sorted_nodes = sorted(nodes.keys())
 
     all_tables: Dict[str, Dict[str, Dict[str, Any]]] = {}
-    for source in sorted(nodes.keys()):
-        dist, prev = run_dijkstra(nodes, links, source, infinity=infinity)
+    for source in sorted_nodes:
+        dist, prev = _run_dijkstra_from_adj(adj, source, infinity=infinity)
         all_tables[source] = {
             dest: {
                 "cost": dist[dest],
                 "next_hop": get_next_hop(source, dest, prev),
             }
-            for dest in sorted(nodes.keys())
+            for dest in sorted_nodes
         }
 
     return all_tables
